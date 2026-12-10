@@ -289,6 +289,21 @@ forbid minting the IAM user / access key or the service-account key. The
 `artifacts` step then fails with a clear message — you can instead supply your own
 bucket-scoped credentials directly in the `cmf-artifacts-creds` secret.
 
+**Keyless on GCP (`GCP_WORKLOAD_IDENTITY=true`).** Use this when org policy forbids service-account
+keys (an IAM deny on `iam.serviceAccountKeys.create`, key upload and HMAC keys blocked) or the project
+is at its service-account quota. `cluster` then creates the GKE cluster with a workload pool
+(`<project>.svc.id.goog`), and `artifacts` creates **no service account, no key and no secret**: it
+grants `roles/storage.objectAdmin` on the bucket directly to the Kubernetes namespaces (`confluent`
+plus each Flink namespace) via `principalSet://iam.googleapis.com/projects/<num>/locations/global/workloadIdentityPools/<project>.svc.id.goog/namespace/<ns>`.
+CMF and its compile workers run with `fs.gs.auth.type=APPLICATION_DEFAULT`, and the Flink pods drop
+`GOOGLE_APPLICATION_CREDENTIALS` and the key volume, so every pod authenticates through the GKE
+metadata server. Set it before `up`; a cluster created without it must be deleted and recreated
+(`up` stops with an error otherwise). The bucket needs **uniform bucket-level access** (the script
+sets it) - without it GCS answers `412 ... requires that Uniform Bucket Level Access be enabled` and
+every artifact upload, statement plan and checkpoint fails with an I/O error. Verified on GKE with
+the full security model: `cmf://` artifact upload, the Java job in `prod` and `test`, and durable
+state on the bucket.
+
 Tunables (see `config.sh`): `ARTIFACTS_BUCKET_PREFIX` (default `cpf-artifacts`),
 `ARTIFACTS_GCS_LOCATION` (derived from `ZONE`), `ARTIFACTS_MAX_UPLOAD_SIZE`
 (`250MB`), `ARTIFACTS_CREDS_SECRET`, and `ARTIFACTS_S3_PLUGIN_JAR` /
@@ -380,7 +395,7 @@ Run these yourself, as needed, after `up`:
 | `security` | Creates the RBAC role bindings for the demo users (needs `CMF_SECURITY_ENABLED=true` on the `cmf` step): `admin` is a super user, every other user is limited to the Flink environment of the same name |
 | `security-test` | Runs the end-to-end security test: authentication plus per-user, per-environment read/write checks; PASS/FAIL per check, non-zero exit on failure |
 | `kafka-acls` | Creates the prefixed Kafka ACLs (needs `KAFKA_SECURITY_ENABLED=true` on the `kafka` step) |
-| `java-app [env]` | Deploys the custom Java job (`app/kafka-demo-job`) in an environment: uploads the JAR as a `cmf://` artifact, creates its sink topic (+ Kafka credentials with Kafka security) and starts it. Needs `CMF_ARTIFACTS_ENABLED=true` |
+| `java-app [env]` | Deploys the custom Java job (`app/kafka-demo-job`) in an environment: uploads the JAR as a `cmf://` artifact, creates its sink topic (+ Kafka credentials with Kafka security) and starts it. Needs `CMF_ARTIFACTS_ENABLED=true`, or on GCP without artifacts bakes the JAR into a Flink image pushed to a per-user Artifact Registry repo (`cpf-demo-<user>`, deleted by `down`) and loads it with `local://` |
 | `c3-ui` | Ensures the Control Center port-forward (same as step 12) and opens the C3 web UI in a browser (`http://localhost:9021/home`) |
 | `status` | Shows pod health, Flink environments, and port-forward status |
 | `stop-port-forward` | Stops all background port-forwards started by this script (both the CMF and Control Center forwards) |
