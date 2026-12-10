@@ -281,12 +281,22 @@ cmd_cluster_gcp() {
   if gcloud container clusters describe "$CLUSTER_NAME" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1; then
     warn "cluster '$CLUSTER_NAME' already exists, skipping create"
   else
+    # Workload Identity: pods get Google credentials from the GKE metadata server, so no
+    # static service-account key is needed (see GCP_WORKLOAD_IDENTITY in config.sh).
+    local wi_flag=()
+    [[ "$GCP_WORKLOAD_IDENTITY" == "true" ]] && wi_flag=(--workload-pool "${PROJECT}.svc.id.goog")
     gcloud container clusters create "$CLUSTER_NAME" \
       --zone "$ZONE" \
       --num-nodes "$NUM_NODES" \
       --machine-type "$MACHINE_TYPE" \
       --labels "cflt_managed_by=user,cflt_managed_id=${CFLT_USER}" \
+      ${wi_flag[@]+"${wi_flag[@]}"} \
       --project "$PROJECT"
+  fi
+  if [[ "$GCP_WORKLOAD_IDENTITY" == "true" ]]; then
+    [[ -n "$(gcloud container clusters describe "$CLUSTER_NAME" --zone "$ZONE" --project "$PROJECT" \
+        --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null)" ]] \
+      || die "GCP_WORKLOAD_IDENTITY=true but cluster '$CLUSTER_NAME' has no Workload Identity pool - delete it ('down') and re-run 'up'"
   fi
   gcloud container clusters get-credentials "$CLUSTER_NAME" --zone "$ZONE" --project "$PROJECT"
   kubectl cluster-info
@@ -729,8 +739,47 @@ EOF
   log "S3 artifact storage ready: basePath ${CMF_ARTIFACTS_BASE_PATH}"
 }
 
+# Creates the artifact bucket (labelled) if it doesn't exist yet.
+ensure_artifacts_bucket_gcp() {
+  local bucket="$ARTIFACTS_BUCKET"
+  if gcloud storage buckets describe "gs://${bucket}" --project "$PROJECT" >/dev/null 2>&1; then
+    warn "GCS bucket 'gs://$bucket' already exists, skipping create"
+    if [[ "$GCP_WORKLOAD_IDENTITY" == "true" ]]; then
+      gcloud storage buckets update "gs://${bucket}" --project "$PROJECT" --uniform-bucket-level-access >/dev/null
+    fi
+  else
+    # `gcloud storage buckets create` has no --labels flag; apply labels via update.
+    # Uniform bucket-level access is required for IAM-only principals (Workload Identity).
+    gcloud storage buckets create "gs://${bucket}" --location="$ARTIFACTS_GCS_LOCATION" --project "$PROJECT" \
+      --uniform-bucket-level-access
+    gcloud storage buckets update "gs://${bucket}" --project "$PROJECT" \
+      --update-labels="cflt_managed_by=user,cflt_managed_id=${CFLT_USER}" >/dev/null
+  fi
+}
+
+# Keyless variant (GCP_WORKLOAD_IDENTITY=true): no service account, no key, no secret. The
+# bucket is opened directly to the Kubernetes namespaces that need it (CMF + its compile
+# workers in $CONFLUENT_NAMESPACE, the Flink clusters in each Flink namespace) through
+# GKE Workload Identity "direct resource access" principals.
+cmd_artifacts_gcp_wi() {
+  local bucket="$ARTIFACTS_BUCKET" num ns
+  log "Setting up GCS artifact storage with Workload Identity (no keys): bucket 'gs://$bucket' (location $ARTIFACTS_GCS_LOCATION)"
+  ensure_artifacts_bucket_gcp
+  num=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)') \
+    || die "could not read the project number of $PROJECT"
+  for ns in "$CONFLUENT_NAMESPACE" ${FLINK_NAMESPACES//,/ }; do
+    log "Granting objectAdmin on gs://${bucket} to all pods in namespace '$ns'"
+    gcloud storage buckets add-iam-policy-binding "gs://${bucket}" \
+      --member="principalSet://iam.googleapis.com/projects/${num}/locations/global/workloadIdentityPools/${PROJECT}.svc.id.goog/namespace/${ns}" \
+      --role=roles/storage.objectAdmin >/dev/null \
+      || die "could not bind namespace '$ns' on the bucket"
+  done
+  log "GCS artifact storage ready (Workload Identity): basePath ${CMF_ARTIFACTS_BASE_PATH}"
+}
+
 cmd_artifacts_gcp() {
   require_cmds gcloud
+  if [[ "$GCP_WORKLOAD_IDENTITY" == "true" ]]; then cmd_artifacts_gcp_wi; return; fi
   local bucket="$ARTIFACTS_BUCKET" sa_id="$ARTIFACTS_BUCKET" sa_email keyfile
   # Reuse an existing SA (ARTIFACTS_GCS_SA) when set - needed when the project is at
   # its SA-per-project quota. Otherwise mint a dedicated one named after the bucket.
@@ -807,7 +856,8 @@ render_flink_storage() {
     --arg scheme "$scheme" \
     --arg override "$override" \
     --arg secret "$ARTIFACTS_CREDS_SECRET" \
-    --arg cloud "$CLOUD" '
+    --arg cloud "$CLOUD" \
+    --arg wi "$GCP_WORKLOAD_IDENTITY" '
     ($path | ltrimstr(".") | split(".")) as $p
     | getpath($p) as $spec
     | (if $override != "" then $override
@@ -818,6 +868,8 @@ render_flink_storage() {
              {name:"AWS_SECRET_ACCESS_KEY", valueFrom:{secretKeyRef:{name:$secret, key:"aws-secret-access-key"}}},
              {name:"ENABLE_BUILT_IN_PLUGINS", value:$plugin}
            ] }
+       elif $wi == "true" then
+         { env: [ {name:"ENABLE_BUILT_IN_PLUGINS", value:$plugin} ] }
        else
          { env: [
              {name:"GOOGLE_APPLICATION_CREDENTIALS", value:"/mnt/gcs/gcs-key.json"},
@@ -825,7 +877,7 @@ render_flink_storage() {
            ],
            volumeMounts: [ {name:"gcs-creds", mountPath:"/mnt/gcs", readOnly:true} ] }
        end) as $container
-    | (if $cloud == "gcp" then
+    | (if $cloud == "gcp" and $wi != "true" then
          { spec: { containers: [ ({name:"flink-main-container"} + $container) ],
                    volumes: [ {name:"gcs-creds", secret:{secretName:$secret}} ] } }
        else
@@ -949,6 +1001,14 @@ cmd_cmf() {
         )
         ;;
       gcp)
+        if [[ "$GCP_WORKLOAD_IDENTITY" == "true" ]]; then
+          # Keyless: the GCS connector picks up the pod's Workload Identity from the metadata
+          # server (CMF and its compile workers each run in $CONFLUENT_NAMESPACE).
+          set_args+=(
+            --set-string 'cmf.artifacts.configuration.fs\.gs\.auth\.type=APPLICATION_DEFAULT'
+            --set-string "cmf.artifacts.configuration.fs\.gs\.project\.id=${PROJECT}"
+          )
+        else
         set_args+=(
           --set-string 'cmf.artifacts.configuration.fs\.gs\.auth\.type=SERVICE_ACCOUNT_JSON_KEYFILE'
           --set-string 'cmf.artifacts.configuration.fs\.gs\.auth\.service\.account\.json\.keyfile=${GCS_KEY_FILE}'
@@ -970,6 +1030,7 @@ cmd_cmf() {
           --set-string "cmf.statementService.workers.mountedVolumes.volumeMounts[0].mountPath=/mnt/gcs"
           --set "cmf.statementService.workers.mountedVolumes.volumeMounts[0].readOnly=true"
         )
+        fi
         ;;
     esac
   fi
@@ -979,7 +1040,7 @@ cmd_cmf() {
   if [[ "$CMF_SECURITY_ENABLED" == "true" ]]; then
     ensure_security_secrets
     local mv=0 super="${CMF_SECURITY_USERS%% *}"
-    [[ "$CMF_ARTIFACTS_ENABLED" == "true" && "$CLOUD" == "gcp" ]] && mv=1
+    [[ "$CMF_ARTIFACTS_ENABLED" == "true" && "$CLOUD" == "gcp" && "$GCP_WORKLOAD_IDENTITY" != "true" ]] && mv=1
     local mv2=$((mv + 1))
     set_args+=(
       --set cmf.mds.enabled=true
@@ -1751,10 +1812,41 @@ kafka_ensure_topic() {
 # environment it: builds the JAR if needed, uploads it as an artifact, creates the sink topic,
 # (with Kafka security) puts the environment's Kafka credentials in a k8s secret the pod reads
 # as env vars, and deploys. Needs CMF_ARTIFACTS_ENABLED=true.
+# Builds the Java demo job into a Flink image and pushes it to a per-user Artifact Registry
+# repo (GCP). Keyless: uses the caller's own gcloud login, no service-account key. Sets
+# JAVA_APP_IMAGE. Idempotent: the repo is created once, the image is rebuilt/pushed each run.
+java_app_build_image_gcp() {
+  local jar="$1" region="${ZONE%-*}" repo="${JAVA_DEMO_IMAGE_REPO_PREFIX}-${CFLT_USER}" base work
+  require_cmds docker gcloud jq
+  base=$(jq -r '.spec.image' "$JAVA_DEMO_APP_FILE")
+  JAVA_APP_IMAGE="${region}-docker.pkg.dev/${PROJECT}/${repo}/kafka-demo-job:1.0"
+  if ! gcloud artifacts repositories describe "$repo" --location "$region" --project "$PROJECT" >/dev/null 2>&1; then
+    log "Creating Artifact Registry repo '$repo' in $region"
+    gcloud artifacts repositories create "$repo" --repository-format=docker --location "$region" \
+      --project "$PROJECT" --labels="cflt_managed_by=user,cflt_managed_id=${CFLT_USER}" --quiet \
+      || die "could not create Artifact Registry repo '$repo'"
+  fi
+  log "Building and pushing $JAVA_APP_IMAGE (JAR baked into $base)"
+  gcloud auth print-access-token | docker login -u oauth2accesstoken --password-stdin "${region}-docker.pkg.dev" >/dev/null \
+    || die "docker login to ${region}-docker.pkg.dev failed"
+  work=$(mktemp -d)
+  cp "$jar" "$work/$JAVA_DEMO_JAR_NAME"
+  printf 'FROM %s\nCOPY %s /opt/flink/usrlib/%s\n' "$base" "$JAVA_DEMO_JAR_NAME" "$JAVA_DEMO_JAR_NAME" > "$work/Dockerfile"
+  docker buildx build --platform linux/amd64 --push -t "$JAVA_APP_IMAGE" "$work" \
+    || { rm -rf "$work"; die "image build/push failed"; }
+  rm -rf "$work"
+}
+
 cmd_java_app() {
   require_cmds confluent jq kubectl
-  [[ "$CMF_ARTIFACTS_ENABLED" == "true" ]] \
-    || die "the Java demo app is deployed from a cmf:// artifact - run with CMF_ARTIFACTS_ENABLED=true (and CMF_ARTIFACTS_BASE_PATH on the cmf step)"
+  # With artifacts on, the JAR is uploaded as a cmf:// artifact. Without them (e.g. an org
+  # policy forbids the static key the bucket needs) the JAR is baked into a custom Flink
+  # image pushed to Artifact Registry and loaded with local:// - keyless, GCP only.
+  local use_artifacts=false
+  [[ "$CMF_ARTIFACTS_ENABLED" == "true" ]] && use_artifacts=true
+  if [[ "$use_artifacts" != "true" && "$CLOUD" != "gcp" ]]; then
+    die "without CMF_ARTIFACTS_ENABLED=true the Java app is shipped as a custom image, which is only implemented for --gcp"
+  fi
   ensure_cmf_port_forward
   require_cmf_access
   local env="${1:-prod}" p jar sink user spec d
@@ -1765,20 +1857,29 @@ cmd_java_app() {
     log "Building $JAVA_DEMO_APP_DIR (mvn package)"
     (cd "$JAVA_DEMO_APP_DIR" && mvn -q -B package -DskipTests) || die "maven build failed"
   fi
-  if confluent flink artifact describe "$JAVA_DEMO_JAR_NAME" --environment "$env" >/dev/null 2>&1; then
-    log "Artifact '$JAVA_DEMO_JAR_NAME' already uploaded to environment '$env'"
+  local jar_uri image=""
+  if [[ "$use_artifacts" == "true" ]]; then
+    if confluent flink artifact describe "$JAVA_DEMO_JAR_NAME" --environment "$env" >/dev/null 2>&1; then
+      log "Artifact '$JAVA_DEMO_JAR_NAME' already uploaded to environment '$env'"
+    else
+      log "Uploading artifact '$JAVA_DEMO_JAR_NAME' to environment '$env'"
+      confluent flink artifact create "$JAVA_DEMO_JAR_NAME" --artifact-file "$jar" --environment "$env" >/dev/null \
+        || die "artifact upload failed"
+    fi
+    jar_uri="cmf://${env}/${JAVA_DEMO_JAR_NAME}?version=1"
   else
-    log "Uploading artifact '$JAVA_DEMO_JAR_NAME' to environment '$env'"
-    confluent flink artifact create "$JAVA_DEMO_JAR_NAME" --artifact-file "$jar" --environment "$env" >/dev/null \
-      || die "artifact upload failed"
+    java_app_build_image_gcp "$jar"
+    image="$JAVA_APP_IMAGE"
+    jar_uri="local:///opt/flink/usrlib/${JAVA_DEMO_JAR_NAME}"
   fi
   sink="${p}java_category_totals"
   log "Ensuring sink topic '$sink'"
   kafka_ensure_topic "$sink"
   d=$(mktemp -d); spec="$d/kafka-demo-job.json"
-  jq --arg env "$env" --arg src "${p}demo_events" --arg sink "$sink" --arg jar "$JAVA_DEMO_JAR_NAME" '
-      .spec.job.jarURI = "cmf://\($env)/\($jar)?version=1"
-      | .spec.job.args = ["--source-topic", $src, "--sink-topic", $sink]' "$JAVA_DEMO_APP_FILE" > "$spec"
+  jq --arg src "${p}demo_events" --arg sink "$sink" --arg uri "$jar_uri" --arg image "$image" '
+      .spec.job.jarURI = $uri
+      | .spec.job.args = ["--source-topic", $src, "--sink-topic", $sink]
+      | if $image != "" then .spec.image = $image else . end' "$JAVA_DEMO_APP_FILE" > "$spec"
   if [[ "$KAFKA_SECURITY_ENABLED" == "true" ]]; then
     user=$(kafka_env_user "$env")
     log "Kafka credentials for '$user' -> secret kafka-client-creds in namespace '$env'"
@@ -1875,6 +1976,12 @@ cmd_down_gcp() {
   gcloud container clusters delete "$CLUSTER_NAME" --zone "$ZONE" --project "$PROJECT" --quiet
   delete_pv_disks_gcp "$pv_disks"
   teardown_artifacts_gcp "$gcs_key_id" "$gcs_sa"
+  local img_repo="${JAVA_DEMO_IMAGE_REPO_PREFIX}-${CFLT_USER}"
+  if gcloud artifacts repositories describe "$img_repo" --location "${ZONE%-*}" --project "$PROJECT" >/dev/null 2>&1; then
+    log "Deleting Artifact Registry repo '$img_repo'"
+    gcloud artifacts repositories delete "$img_repo" --location "${ZONE%-*}" --project "$PROJECT" --quiet \
+      || warn "could not delete Artifact Registry repo '$img_repo'"
+  fi
 }
 
 # Prints "<disk-name> <zone>" for every GCE PD that backs a PV in this cluster. Uses an
@@ -2092,8 +2199,9 @@ Standalone commands (not run by `up`):
   security-test           Run the end-to-end security test (authentication + per-user/
                           per-environment read and write access), PASS/FAIL per check
   java-app [env]          Deploy the custom Java job (app/kafka-demo-job) in an environment: uploads
-                          the JAR as a cmf:// artifact, creates its sink topic (+ Kafka credentials
-                          with KAFKA_SECURITY_ENABLED) and starts it (needs CMF_ARTIFACTS_ENABLED=true)
+                          the JAR as a cmf:// artifact (or, on GCP without CMF_ARTIFACTS_ENABLED, bakes it
+                          into an Artifact Registry image and uses local://), creates its sink topic
+                          (+ Kafka credentials with KAFKA_SECURITY_ENABLED) and starts it
   cmf-ui                  Ensure the CMF port-forward (same as step 11) and open the CMF 2.5
                           web UI in a browser (root of :8080, same port as the REST API)
   c3-ui                   Ensure the Control Center port-forward (same as step 12) and open

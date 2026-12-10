@@ -68,6 +68,11 @@
 # GCP only: reuse an existing service account instead of minting one (e.g. when the
 # project is at its SA-per-project quota). When set, cmd_artifacts_gcp grants this SA
 # objectAdmin on the bucket and mints a JSON key for it rather than creating a new SA.
+: "${GCP_WORKLOAD_IDENTITY:=false}"                # GCP only: keyless artifact storage via GKE Workload Identity. The cluster gets a
+                                                 # workload pool, the bucket is granted to the confluent + Flink namespaces (no SA, no
+                                                 # key, no secret), and CMF/Flink use Application Default Credentials. Needed where org
+                                                 # policy forbids service-account keys. Set before `cluster`/`up`; an existing cluster
+                                                 # created without it must be recreated.
 : "${ARTIFACTS_GCS_SA:=}"                        # existing SA email, e.g. me@<project>.iam.gserviceaccount.com
 # Flink built-in filesystem plugin enabled on the Flink cluster so it can fetch cmf://
 # artifacts itself (CMF does NOT pass its creds to the cluster). Leave EMPTY to derive the
@@ -159,3 +164,4 @@ export CONFLUENT_CMF_URL
 : "${JAVA_DEMO_APP_DIR:=app/kafka-demo-job}"          # Maven project (mvn package -> target/kafka-demo-job-1.0.jar)
 : "${JAVA_DEMO_APP_FILE:=app/kafka-demo-job.json}"    # FlinkApplication template (jarURI/args are set per environment)
 : "${JAVA_DEMO_JAR_NAME:=kafka-demo-job.jar}"         # artifact name in CMF
+: "${JAVA_DEMO_IMAGE_REPO_PREFIX:=cpf-demo}"          # GCP, artifacts off: Artifact Registry repo = <prefix>-<user>, holds the Flink image with the JAR baked in

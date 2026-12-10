@@ -133,6 +133,15 @@ any other config change.
   set => CMF defaults `INSERT INTO` statements to `upgradeMode: savepoint`, so state survives
   statement stop/resume and a pool suspend/resume. `SELECT` never keeps state, and the dirs only work
   on the pool, not in a statement's own config.
+- **Keyless GCP artifacts (`GCP_WORKLOAD_IDENTITY=true`).** For orgs that deny service-account key
+  creation. `cmd_cluster_gcp` adds `--workload-pool`; `cmd_artifacts_gcp_wi` creates only the bucket
+  (with uniform bucket-level access - REQUIRED, GCS returns 412 otherwise) and grants objectAdmin to
+  `principalSet://.../namespace/<ns>` for `confluent` + each Flink namespace; `cmd_cmf` sets
+  `fs.gs.auth.type=APPLICATION_DEFAULT` with no key mounts (so the security `mountedVolumes` index
+  starts at 0, not 1); `render_flink_storage` omits `GOOGLE_APPLICATION_CREDENTIALS`/the key volume.
+  Without artifacts, `java-app` (GCP) bakes the JAR into a Flink image in Artifact Registry
+  (`java_app_build_image_gcp`) and uses `local://`. Don't edit `demo.sh` while a run is in progress -
+  bash reads the script incrementally and the run dies with a syntax error.
 - **CMF 2.5 feature flags** (`CMF_ENVIRONMENT_CATALOG_ENABLED`,
   `CMF_MCP_ENABLED`, `CMF_MCP_WRITE_TOOLS_ENABLED`, `CMF_STACKTRACE_LOGGING`,
   `CMF_ARTIFACTS_ENABLED`) are passed by `cmd_cmf` as helm `--set` flags,
